@@ -1,146 +1,140 @@
 from itertools import groupby
 import os
 
-SHORT_LIMIT = 20_000
-WINDOW = 8_192
-EQ_TABLE = b"\x01" + b"\x00" * 255
+SHORT_THRESHOLD = 20_000
+SAMPLE_LEN = 8192
+_EQ_TRANS = bytes((1,)) + bytes(255)
 
 
-def scan_bytes(buf: bytes) -> bytearray:
+def _encode_single_pass(data: bytes) -> bytearray:
     out = bytearray()
-    push = out.append
-    push_many = out.extend
-    if len(buf) >= 200:
-        dec = [b""] * 58 + [str(n).encode() for n in range(10, 1000)]
-        dec_limit = 1048
-    else:
-        dec = ()
-        dec_limit = 0
+    append = out.append
+    extend = out.extend
+    nums = None
 
-    stream = iter(buf)
-    curr = next(stream)
-    run_code = 49
-    for ch in stream:
-        if ch != curr:
-            push(curr)
-            if run_code < 58:
-                push(run_code)
-            elif run_code < dec_limit:
-                push_many(dec[run_code])
-            else:
-                push_many(str(run_code - 48).encode())
-            curr = ch
-            run_code = 49
+    it = iter(data)
+    prev = next(it)
+    count = 49
+    for b in it:
+        if b == prev:
+            count += 1
         else:
-            run_code += 1
+            append(prev)
+            if count < 58:
+                append(count)
+            else:
+                c = count - 48
+                if c < 1000:
+                    if nums is None:
+                        nums = [f"{i}".encode() for i in range(min(len(data) + 1, 1000))]
+                    extend(nums[c])
+                else:
+                    extend(str(c).encode())
+            prev = b
+            count = 49
 
-    push(curr)
-    if run_code < 58:
-        push(run_code)
-    elif run_code < dec_limit:
-        push_many(dec[run_code])
+    append(prev)
+    if count < 58:
+        append(count)
     else:
-        push_many(str(run_code - 48).encode())
+        extend(str(count - 48).encode())
     return out
 
 
-def splice_rare_runs(buf: bytes) -> bytearray:
-    size = len(buf)
-    inter = bytearray(b"1") * (size * 2)
-    inter[0::2] = buf
+def _count_eq_pairs(sample: bytes) -> int:
+    n = len(sample)
+    v = int.from_bytes(sample, "little")
+    diff = (v ^ (v >> 8)).to_bytes(n, "little")
+    return diff.count(0, 0, n - 1)
 
-    val = int.from_bytes(buf, "little")
-    mask = (val ^ (val >> 8)).to_bytes(size, "little").translate(EQ_TABLE)
-    locate = mask.find
-    hit = locate(1, 0)
-    if hit == -1:
+
+def _encode_sparse(data: bytes) -> bytearray:
+    n = len(data)
+    inter = bytearray(b"1") * (n * 2)
+    inter[0::2] = data
+
+    v = int.from_bytes(data, "little")
+    mask = (v ^ (v >> 8)).to_bytes(n, "little").translate(_EQ_TRANS)
+    del v
+
+    find = mask.find
+    limit = n - 1
+    start = find(1, 0, limit)
+    if start == -1:
         return inter
 
-    view = memoryview(inter)
-    doubles = [bytes((c, 50)) for c in range(128)]
     out = bytearray()
-    push = out.append
-    push_many = out.extend
-    offset = 0
-    while hit != -1:
-        if hit > offset:
-            push_many(view[offset << 1 : hit << 1])
-        if mask[hit + 1]:
-            stop = locate(0, hit + 2)
-            if stop == -1:
-                stop = size - 1
-            length = stop - hit + 1
-            push(buf[hit])
-            if length < 10:
-                push(48 + length)
-            else:
-                push_many(str(length).encode())
+    append = out.append
+    extend = out.extend
+    pos = 0
+    while start != -1:
+        if start > pos:
+            extend(inter[pos << 1 : start << 1])
+        nxt = start + 1
+        if mask[nxt] == 0:
+            append(data[start])
+            append(50)
+            pos = start + 2
         else:
-            stop = hit + 1
-            push_many(doubles[buf[hit]])
-        offset = stop + 1
-        hit = locate(1, offset)
+            end = find(0, nxt + 1)
+            if end == -1:
+                end = limit
+            run_len = end - start + 1
+            append(data[start])
+            if run_len < 10:
+                append(48 + run_len)
+            else:
+                extend(str(run_len).encode())
+            pos = end + 1
+        start = find(1, pos, limit)
 
-    if offset < size:
-        push_many(view[offset << 1 :])
+    if pos < n:
+        extend(inter[pos << 1 :])
     return out
 
 
-def group_long_runs(buf: bytes) -> bytes:
-    singles = [bytes((c,)) for c in range(128)]
-    dec = [str(n).encode() for n in range(1000)]
-    _len = len
-    _list = list
-    _str = str
-    return b"".join(
-        [
-            singles[ch] + (dec[n] if (n := _len(_list(grp))) < 1000 else _str(n).encode())
-            for ch, grp in groupby(buf)
-        ]
-    )
+def _encode_groupby(data: bytes) -> bytes:
+    n = len(data)
+    if data[0] == data[-1] and data.count(data[0]) == n:
+        return f"{chr(data[0])}{n}".encode("ascii")
+    return "".join(
+        [f"{chr(k)}{sum(g) // k}" for k, g in groupby(data)]
+    ).encode("ascii")
 
 
-def compress_runs(buf: bytes) -> bytes | bytearray:
-    size = len(buf)
-    if size == 0:
+def encode(data: bytes) -> bytes | bytearray:
+    n = len(data)
+    if n == 0:
         return b""
-    if size < SHORT_LIMIT:
-        return scan_bytes(buf)
+    if n < SHORT_THRESHOLD:
+        return _encode_single_pass(data)
 
-    w = WINDOW
-    mid = (size - w) >> 1
-    eq_hits = 0
-    for start in (0, mid, size - w):
-        chunk = buf[start : start + w]
-        v = int.from_bytes(chunk, "little")
-        eq_hits += (v ^ (v >> 8)).to_bytes(w, "little").translate(EQ_TABLE).count(1, 0, w - 1)
+    w = SAMPLE_LEN
+    mid = (n - w) >> 1
+    eq = (
+        _count_eq_pairs(data[:w])
+        + _count_eq_pairs(data[mid : mid + w])
+        + _count_eq_pairs(data[n - w :])
+    )
+    total_pos = 3 * w
+    if eq * 8 < total_pos:
+        return _encode_sparse(data)
+    if (total_pos - eq) * 20 < total_pos:
+        return _encode_groupby(data)
+    return _encode_single_pass(data)
 
-    pair_total = 3 * (w - 1)
-    if eq_hits * 8 < pair_total:
-        return splice_rare_runs(buf)
-    if (pair_total - eq_hits) * 20 < pair_total:
-        return group_long_runs(buf)
-    return scan_bytes(buf)
 
-
-def run_io(input_dir: str = "/input", output_dir: str = "/output") -> None:
-    in_file = None
-    for entry in os.listdir(input_dir):
-        if entry.endswith(".in"):
-            in_file = entry
-            break
-    if in_file is None:
-        raise FileNotFoundError(f"No .in file found in {input_dir}")
-
-    os.makedirs(output_dir, exist_ok=True)
-    with open(f"{input_dir}/{in_file}", "rb") as src:
-        payload = src.read().rstrip(b"\r\n")
-
-    result = compress_runs(payload)
-    out_file = in_file[:-3] + ".out"
-    with open(f"{output_dir}/{out_file}", "wb") as dst:
-        dst.write(result)
+def main() -> None:
+    in_dir = "/input"
+    out_dir = "/output"
+    in_name = next(name for name in os.listdir(in_dir) if name.endswith(".in"))
+    with open(f"{in_dir}/{in_name}", "rb") as f:
+        data = f.read().rstrip(b"\r\n")
+    result = encode(data)
+    os.makedirs(out_dir, exist_ok=True)
+    with open(f"{out_dir}/{in_name[:-3]}.out", "wb") as f:
+        f.write(result)
 
 
 if __name__ == "__main__":
-    run_io()
+    main()
