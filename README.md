@@ -6,14 +6,14 @@
 
 ## Adaptive Strategy
 
-This encoder reads the input file as raw bytes and chooses between three specialized paths to keep CPU time and startup overhead minimal:
+`run_io` discovers the `.in` file in `/input`, reads it as raw bytes, strips any trailing LF/CRLF, and hands it to `compress_runs`, which combines sampling and dispatch across three specialized encoders while keeping imports minimal (`os` and `itertools.groupby`):
 
-1. **Short inputs (< 20,000 bytes):** Runs a tight single-pass byte scan into a `bytearray`, appending single-digit counts directly as ASCII bytes and using a small precomputed table for multi-digit counts under 1,000.
-2. **Run-structure sampling (≥ 20,000 bytes):** Inspects three 8 KB windows (start, middle, end) by loading each window as a little-endian integer, XORing with itself shifted right by 8 bits, translating zero bytes (equal adjacent letters) to `1` and non-zero bytes to `0`, and counting matches in C.
+1. **Short inputs (< 20,000 bytes):** Calls `scan_bytes`, a tight single-pass `bytearray` scanner that tracks run lengths directly as ASCII digit byte codes (`49`..`57`) to avoid per-run addition, and lazily builds a shifted decimal lookup table for counts under 1,000 only when the input is at least 200 bytes.
+2. **Run-structure sampling (≥ 20,000 bytes):** Inspects three 8 KB windows (start, middle, end) inside `compress_runs` by loading each window as a little-endian integer, XORing it with itself shifted right by 8 bits, translating zero bytes (equal adjacent letters) to `1` and non-zero bytes to `0`, and counting matches in C.
 3. **Dispatch by run density:**
-   - **Mostly singletons (< 1/8 equal adjacencies):** Pre-fills a `bytearray` with `'1'` bytes and assigns the input into even positions, builds the full equal-adjacency mask using the same integer XOR trick, then uses `bytes.find` to jump only over runs of length ≥ 2 while streaming zero-copy `memoryview` slices of the surrounding singletons directly into the output `bytearray`.
-   - **Very long runs (< 1/20 estimated runs per position):** Delegates scanning to C via `itertools.groupby`, formatting each `(letter, count)` chunk and joining the resulting bytes.
-   - **Medium runs (everything else):** Falls back to the single-pass `bytearray` encoder.
+   - **Mostly singletons (< 1/8 equal adjacencies):** Calls `splice_rare_runs`, which pre-fills a `bytearray` with `'1'` bytes, overwrites even positions with the input, computes the full equal-adjacency mask via the integer XOR trick, and jumps across runs of length ≥ 2 with `bytes.find`, streaming zero-copy `memoryview` slices of the surrounding singletons directly into the output `bytearray` and appending counts in place.
+   - **Very long runs (< 1/20 estimated runs per position):** Calls `group_long_runs`, delegating run grouping to C via `itertools.groupby`, formatting each `(letter, count)` chunk with local bindings and a small decimal table, and joining the bytes.
+   - **Medium runs (everything else):** Falls back to `scan_bytes`.
 
 ## Run it
 
