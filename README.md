@@ -6,13 +6,13 @@
 
 ## Strategy
 
-To keep both startup overhead and execution time low under `python3 -P -s`, the encoder uses only built-in/preloaded standard library modules (`os` and `itertools.groupby`) and adapts its encoding path to the input's length and run structure:
+`main.py` keeps startup minimal (importing only `os` at top level and lazily importing `itertools.groupby`) and adapts its encoding path to the input's length and run structure:
 
-- **Short inputs (`< 20,000` bytes):** Runs a tight single pass over `bytes` into a `bytearray`, tracking counts directly in ASCII digit codepoints (`49..57`) so single-digit counts append without arithmetic and lazily caching decimal byte strings for counts `10..999`.
-- **Sampling long inputs:** Inspects three 8 KB windows (start, middle, end) by interpreting each window as a little-endian integer, XORing it with itself shifted right by 8 bits, converting back to bytes, and counting zero bytes in `0..w-2` to estimate equal adjacencies and run density.
-- **Rare equal adjacencies (`< 1/8` of sampled positions):** Pre-fills a `2n`-byte `bytearray` with `'1'` and writes the input at even indices in a single strided assignment, builds a full `0/1` equal-adjacency mask via the integer XOR trick plus a 256-byte translation table, and walks only runs of length `>= 2` (fast-pathing length-2 runs via `mask[start + 1] == 0`), splicing interleaved slices of singles in between.
-- **Very long runs (`< 1/20` estimated runs per position):** Checks `bytes.count` for uniform single-run inputs and otherwise runs `itertools.groupby` in C, computing each run length with `sum(g) // k` before joining the encoded pieces.
-- **Moderate run density:** Falls back to the single-pass `bytearray` encoder.
+- **Short inputs (`< 20,000` letters):** a tight single pass over raw bytes into a `bytearray`, emitting single-digit counts directly as ASCII bytes and using a lazily built decimal table for counts under 1,000.
+- **Sampling long inputs:** three 8 KB windows (start, middle, end) are XOR-shifted as little-endian integers (`v ^ (v >> 8)`) to count equal adjacent byte pairs in C.
+- **Sparse runs (`< 1/8` equal adjacencies):** pre-interleaves the data with `'1'` bytes via `bytearray` slice assignment, builds the full equal-adjacency mask, and jumps only across runs of length `>= 2` while splicing singleton ranges as zero-copy `memoryview` slices.
+- **Long runs (`< 1/20` estimated runs):** uses C-level `itertools.groupby` to group and format runs quickly.
+- **Moderate runs:** falls back to the single-pass byte encoder.
 
 ## Run it
 
